@@ -1,0 +1,340 @@
+# Proxmox'da Ubuntu Server — Tarmoq Muammolari va Yechimlari
+
+> **Holat:** Proxmox IP = `88.88.0.50:8006`, Tarmoq = `88.88.0.0/24`
+
+---
+
+## Muammo turlari
+
+| Holat | Sabab | Bo'lim |
+|-------|-------|--------|
+| `ip a` da IP yo'q, faqat `127.0.0.1` | DHCP ishlamaydi yoki bridge xato | [2-bo'lim](#2-muammo-1--vm-ip-olmaydi) |
+| Ping o'tadi, `apt`/`curl` ishlamaydi | MTU muammosi | [3-bo'lim](#3-muammo-2--ping-otadi-lekin-yuklanmaydi) |
+| IP bo'yicha ping o'tadi, domen bo'yicha o'tmaydi | DNS muammo | [4-bo'lim](#4-muammo-3--dns-ishlamaydi) |
+
+---
+
+## 1. Diagnostika — Avval Shu Buyruqlarni Bajaring
+
+```bash
+# Interfeys va IP holati
+ip a
+ip link show
+
+# Routing
+ip route show
+
+# Ping testlar
+ping -c 4 127.0.0.1        # Loopback (doim ishlashi kerak)
+ping -c 4 88.88.0.1        # Gateway
+ping -c 4 8.8.8.8          # Internet (IP bo'yicha)
+ping -c 4 google.com       # Internet (DNS bo'yicha)
+
+# MTU testi (muhim!)
+ping -M do -s 1472 8.8.8.8
+
+# TCP ulanish testi
+curl -I http://google.com
+```
+
+---
+
+## 2. Muammo 1 — VM IP Olmaydi
+
+### Belgilari
+```bash
+$ ip a
+1: lo: inet 127.0.0.1/8     # Faqat shu, IP yo'q
+2: ens18: state DOWN         # DHCP olmagan!
+```
+
+### Sabablari
+
+**A) Proxmox bridge noto'g'ri:**
+- `vmbr0` da `bridge-ports` bo'sh (fizik karta ulanmagan)
+- VM boshqa bridge ga ulangan
+
+**B) Netplan konfiguratsiyasi yo'q yoki noto'g'ri:**
+- YAML fayli noto'g'ri yozilgan
+- Interfeys nomi mos kelmaydi (`ens18` o'rniga `eth0` yozilgan)
+
+**C) VM hardware sozlamasi xato:**
+- Network kartasi `None` bridge ga ulangan
+- Firewall bloklayapti
+
+---
+
+### Yechim A — Proxmox hostini tekshiring
+
+```bash
+# Proxmox Shell yoki SSH orqali:
+cat /etc/network/interfaces
+```
+
+Quyidagicha bo'lishi kerak:
+
+```
+auto vmbr0
+iface vmbr0 inet static
+    address 88.88.0.50/24
+    gateway 88.88.0.1
+    bridge-ports eno1      # <-- BU BO'SH BO'LMASIN!
+    bridge-stp off
+    bridge-fd 0
+```
+
+> **Proxmox Web UI:** VM → Hardware → Network Device → Bridge: `vmbr0`, Firewall: **o'chiq**
+
+---
+
+### Yechim B — Interfeys nomini aniqlang
+
+```bash
+# Ubuntu VM ichida:
+ip link show
+# yoki
+ls /sys/class/net/
+# Natija: lo  ens18  (yoki eth0, enp3s0 bo'lishi mumkin)
+```
+
+---
+
+### Yechim C — Qo'lda IP berish (vaqtincha)
+
+> ⚠️ Server qayta ishga tushsa o'chadi. Doimiy yechim uchun quyidagiga o'ting.
+
+```bash
+sudo ip addr add 88.88.0.51/24 dev ens18
+sudo ip link set ens18 up
+sudo ip route add default via 88.88.0.1
+
+# Tekshirish
+ping -c 4 8.8.8.8
+```
+
+---
+
+### Yechim D — Netplan orqali doimiy sozlash
+
+```bash
+# Interfeys nomini bilib oling
+ip link show
+
+# Netplan faylini oching
+sudo nano /etc/netplan/00-installer-config.yaml
+```
+
+**Statik IP (sizning holat):**
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    ens18:                      # o'z interfeys nomingizga o'zgartiring
+      addresses:
+        - 88.88.0.51/24         # bo'sh IP tanlang (50 band)
+      routes:
+        - to: default
+          via: 88.88.0.1
+      nameservers:
+        addresses:
+          - 8.8.8.8
+          - 1.1.1.1
+      mtu: 1450                 # MTU muammosini ham hal qiladi
+```
+
+**DHCP (avtomatik IP) uchun:**
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    ens18:
+      dhcp4: true
+      mtu: 1450
+```
+
+```bash
+# Saqlash: Ctrl+O → Enter → Ctrl+X
+
+# Ruxsat va qo'llash
+sudo chmod 600 /etc/netplan/00-installer-config.yaml
+sudo netplan try       # 120 soniya test, Enter = qabul qilish
+sudo netplan apply
+
+# Tekshirish
+ip a show ens18
+ping -c 4 8.8.8.8
+ping -c 4 google.com
+```
+
+---
+
+## 3. Muammo 2 — Ping O'tadi, Lekin Yuklanmaydi
+
+### Belgilari
+```bash
+$ ping 8.8.8.8      # ishlaydi ✓
+$ curl google.com   # ishlamaydi ✗
+$ sudo apt update   # ishlamaydi ✗
+```
+
+### Sababi — MTU muammosi
+
+- `ping` (ICMP) paketlari **kichik** → o'tadi
+- `curl`, `apt`, `wget` (TCP) paketlari **katta** → o'tolmaydi
+- Proxmox virtualizatsiya qatlami MTU ni kamaytiradi
+- Standart: `1500`, Proxmox kerak: `1450`
+
+### MTU ni aniqlash
+
+```bash
+ping -M do -s 1472 8.8.8.8
+# Agar "Message too long, mtu=1450" chiqsa — muammo shu!
+
+# Hozirgi MTU
+ip link show ens18 | grep mtu
+```
+
+### Yechim — Vaqtincha
+
+```bash
+sudo ip link set ens18 mtu 1450
+
+# Tekshirish
+curl -I http://google.com
+sudo apt update
+```
+
+### Yechim — Doimiy (Netplan)
+
+```bash
+sudo nano /etc/netplan/00-installer-config.yaml
+```
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    ens18:
+      dhcp4: true
+      mtu: 1450          # <-- shu qatorni qo'shing
+```
+
+```bash
+sudo netplan apply
+```
+
+### Yechim — Proxmox tomonida (barcha VM larga ta'sir qiladi)
+
+```bash
+# Proxmox hostida:
+sudo nano /etc/network/interfaces
+
+# vmbr0 ga qo'shing:
+#     mtu 1450
+
+sudo systemctl restart networking
+```
+
+---
+
+## 4. Muammo 3 — DNS Ishlamaydi
+
+### Belgilari
+```bash
+$ ping 8.8.8.8        # ishlaydi ✓
+$ ping google.com     # Temporary failure in name resolution ✗
+```
+
+### Yechim
+
+```bash
+sudo nano /etc/resolv.conf
+```
+
+```
+nameserver 8.8.8.8
+nameserver 1.1.1.1
+nameserver 8.8.4.4
+```
+
+**Doimiy yechim (systemd-resolved):**
+
+```bash
+sudo nano /etc/systemd/resolved.conf
+
+# [Resolve] ostiga:
+# DNS=8.8.8.8 1.1.1.1
+# FallbackDNS=8.8.4.4
+
+sudo systemctl restart systemd-resolved
+sudo systemctl enable systemd-resolved
+```
+
+---
+
+## 5. To'liq Yechim — Sizning Holat Uchun
+
+> Proxmox IP: `88.88.0.50`, Gateway: `88.88.0.1`, Tarmoq: `88.88.0.0/24`
+
+```bash
+# 1. Interfeys nomini aniqlang
+ip link show
+
+# 2. Netplan faylini oching
+sudo nano /etc/netplan/00-installer-config.yaml
+
+# 3. Quyidagini yozing (ens18 ni o'z nomingizga o'zgartiring):
+#
+# network:
+#   version: 2
+#   ethernets:
+#     ens18:
+#       addresses:
+#         - 88.88.0.51/24
+#       routes:
+#         - to: default
+#           via: 88.88.0.1
+#       nameservers:
+#         addresses:
+#           - 8.8.8.8
+#           - 1.1.1.1
+#       mtu: 1450
+#
+# Ctrl+O → Enter → Ctrl+X
+
+# 4. Qo'llash
+sudo chmod 600 /etc/netplan/00-installer-config.yaml
+sudo netplan apply
+
+# 5. Tekshirish
+ip a show ens18
+ping -c 4 88.88.0.1
+ping -c 4 8.8.8.8
+ping -c 4 google.com
+curl -I https://google.com
+sudo apt update
+```
+
+---
+
+## 6. Foydali Buyruqlar
+
+```bash
+ip a                              # Barcha interfeys va IP lar
+ip route show                     # Routing jadvali
+sudo netplan apply                # Netplan qo'llash
+sudo netplan try                  # Xavfsiz test (120 soniya)
+sudo systemctl restart networking # Tarmoqni qayta ishga tushirish
+ping -M do -s 1472 8.8.8.8       # MTU testi
+nslookup google.com               # DNS testi
+curl -v http://google.com         # HTTP batafsil testi
+sudo tcpdump -i ens18 -n          # Trafik monitoring
+journalctl -u networking          # Xato loglari
+```
+
+---
+
+> **Eslatma:** YAML faylida bo'shliqlar (space) muhim — TAB ishlatmang!  
+> `netplan try` xavfsizroq — 120 soniyada avvalgi holatga qaytadi.
